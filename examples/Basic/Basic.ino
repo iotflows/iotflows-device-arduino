@@ -8,7 +8,7 @@ void setup() {
   Serial.begin(115200);
   
   // WiFi
-  WiFi.begin("armoni-4-5", "armoni1923");
+  WiFi.begin("your-wifi", "your-wifi-password");
   while (WiFi.status() != WL_CONNECTED) delay(500);    
   Serial.println("Connected to WiFi.");
   
