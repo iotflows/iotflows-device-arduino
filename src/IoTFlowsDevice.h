@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <esp_timer.h>
 #include <mqtt_client.h>
 #include <initializer_list>
 #include <type_traits>
@@ -93,6 +94,7 @@ class IoTFlowsAsset {
   friend class IoTFlowsDevice;
   IoTFlowsDevice* _device = nullptr;
   String _lookupError;
+  int8_t _execution = -1;  // the last state set (on the device's own list), re-sent after a reconnect
   bool check();
   bool publish(const char* action, JsonDocument& payload, time_t timestamp);
 };
@@ -112,7 +114,11 @@ class IoTFlowsDevice {
    */
   bool connect(uint32_t timeoutMs = 30000);
 
-  /** Close the connection. IoTFlows then sets the device's assets to UNKNOWN. */
+  /**
+   * Close the connection. IoTFlows then sets the device's assets to UNKNOWN.
+   * (After every connect and reconnect, IoTFlows sets the assets to STOPPED, and each asset's last execution
+   * state is re-sent 2 seconds later, so a running machine shows RUNNING again after a network drop.)
+   */
   void disconnect();
 
   bool connected() const { return _connected; }
@@ -151,11 +157,14 @@ class IoTFlowsDevice {
   String _lastError;
 
   esp_mqtt_client_handle_t _client = nullptr;
+  esp_timer_handle_t _restoreTimer = nullptr;
   volatile bool _connected = false;
   volatile bool _refused = false;
 
   bool fetchDevice();
   bool publish(const IoTFlowsAsset& asset, const char* action, JsonDocument& payload);
   bool fail(const String& error);
+  void rememberExecution(const String& assetUuid, Execution state);
   static void onMqttEvent(void* self, esp_event_base_t base, int32_t id, void* data);
+  static void restoreExecution(void* self);
 };

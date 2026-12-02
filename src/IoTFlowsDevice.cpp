@@ -7,6 +7,8 @@
 
 static const char* DEFAULT_API_URL = "https://api.iotflows.com";
 static const char* DEFAULT_MQTT_URI = "mqtts://mqtts.connections.iotflows.com:443";
+// IoTFlows sets every asset to STOPPED when the device connects, so each asset's last state is re-sent after this delay
+static const uint64_t RESTORE_DELAY_US = 2000000;
 
 static String normalizeName(const String& name) {
   String out;
@@ -63,10 +65,19 @@ bool IoTFlowsDevice::connect(uint32_t timeoutMs) {
   cfg.session.keepalive = 60;
   cfg.network.reconnect_timeout_ms = 5000;
 
+  esp_timer_create_args_t timerArgs = {};
+  timerArgs.callback = restoreExecution;
+  timerArgs.arg = this;
+  timerArgs.name = "iotflows_restore";
+  if (esp_timer_create(&timerArgs, &_restoreTimer) != ESP_OK) return fail("Failed to create a timer (out of memory?)");
+
   _connected = false;
   _refused = false;
   _client = esp_mqtt_client_init(&cfg);
-  if (!_client) return fail("Failed to create the MQTT client (out of memory?)");
+  if (!_client) {
+    disconnect();
+    return fail("Failed to create the MQTT client (out of memory?)");
+  }
   esp_mqtt_client_register_event(_client, MQTT_EVENT_ANY, onMqttEvent, this);
   if (esp_mqtt_client_start(_client) != ESP_OK) {
     disconnect();
@@ -87,6 +98,11 @@ bool IoTFlowsDevice::connect(uint32_t timeoutMs) {
 }
 
 void IoTFlowsDevice::disconnect() {
+  if (_restoreTimer) {
+    esp_timer_stop(_restoreTimer);
+    esp_timer_delete(_restoreTimer);
+    _restoreTimer = nullptr;
+  }
   if (!_client) return;
   if (_connected) esp_mqtt_client_disconnect(_client);
   esp_mqtt_client_stop(_client);
@@ -101,15 +117,39 @@ void IoTFlowsDevice::onMqttEvent(void* self, esp_event_base_t, int32_t id, void*
   switch (id) {
     case MQTT_EVENT_CONNECTED:
       device->_connected = true;
+      esp_timer_stop(device->_restoreTimer);
+      esp_timer_start_once(device->_restoreTimer, RESTORE_DELAY_US);
       break;
     case MQTT_EVENT_DISCONNECTED:
       device->_connected = false;
+      esp_timer_stop(device->_restoreTimer);
       break;
     case MQTT_EVENT_ERROR:
       if (event->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) device->_refused = true;
       break;
     default:
       break;
+  }
+}
+
+// Runs on the esp_timer task: only reads what connect() set up, and queues the messages for the MQTT task to send
+void IoTFlowsDevice::restoreExecution(void* self) {
+  IoTFlowsDevice* device = static_cast<IoTFlowsDevice*>(self);
+  static const char* names[] = {"RUNNING", "STOPPED", "UNKNOWN"};
+  for (const IoTFlowsAsset& a : device->_assets) {
+    int8_t state = a._execution;
+    if (state < 0 || !device->_connected) continue;
+    String topic = device->_baseTopic + "/assets/" + a.uuid + "/execution";
+    String message = String("{\"execution\":\"") + names[state] + "\"}";
+    if (esp_mqtt_client_enqueue(device->_client, topic.c_str(), message.c_str(), message.length(), 0, 0, true) < 0) {
+      log_w("Failed to re-send the execution state of %s", a.customName.c_str());
+    }
+  }
+}
+
+void IoTFlowsDevice::rememberExecution(const String& assetUuid, Execution state) {
+  for (IoTFlowsAsset& a : _assets) {
+    if (a.uuid == assetUuid) a._execution = static_cast<int8_t>(state);
   }
 }
 
@@ -245,6 +285,7 @@ bool IoTFlowsAsset::publish(const char* action, JsonDocument& payload, time_t ti
 
 bool IoTFlowsAsset::execution(Execution state, time_t timestamp) {
   if (!check()) return false;
+  _device->rememberExecution(uuid, state);  // even if offline now: it's sent once reconnected
   JsonDocument payload;
   switch (state) {
     case Execution::RUNNING: payload["execution"] = "RUNNING"; break;

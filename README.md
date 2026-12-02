@@ -68,6 +68,8 @@ line.execution(Execution::UNKNOWN);  // offline / disconnected / unknown
 
 When the device connects, IoTFlows sets all of its assets to `STOPPED`. When it disconnects, they're set to `UNKNOWN`. You don't need to publish either one yourself.
 
+After every connect and reconnect, the library re-sends each asset's last execution state (2 seconds later, once IoTFlows has reset it to `STOPPED`). So a machine that was running shows `RUNNING` again after a network drop. A state set while offline fails to publish, but it's remembered and sent once the connection is back.
+
 ### Production count
 
 `count` is **incremental**: it adds to the asset's count. It doesn't set a total.
